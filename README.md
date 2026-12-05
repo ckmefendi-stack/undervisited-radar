@@ -1,32 +1,46 @@
-# Undervisited Radar — rank the next Roblox breakout
+# Undervisited Radar — v2 (gradient-boosted trees)
 
-[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![Rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ckmefendi-stack/undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![Reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ckmefendi-stack/undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+Ranks the games likeliest to pass 100,000 visits within 30 days after a
+snapshot, among games under 25,000 visits. Pure Python standard library,
+deterministic, no network.
 
-An entry for the make.fun bounty
-[`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4):
-given a snapshot of undervisited Roblox games, rank the ones most likely to
-break out past 100,000 visits in the next 30 days. $500 USDC, 1st place $151.
+## How it works
 
-`main.py` (Python 3.13, stdlib only) reads `/input/<id>.in` and writes at most
-10 eligible game ids to `/output/<id>.out`. Deterministic, ~0.1 s per snapshot.
+- **Features (16 per game):** spike-cleaned recent level, log growth,
+  time-weighted log slope, acceleration, up-day share, peak share,
+  post-peak retention, tail jump, log age, favorites-share z-score,
+  log session length, log visits, macro drift, peak recency, log forward
+  projection, old-game flag. Names, creators, ids and dates carry no
+  signal and are never used.
+- **Model:** gradient-boosted trees — 40 depth-2 trees, learning rate
+  0.08, min leaf 50 — over ten of those features (raw values, no
+  standardisation). Fitted on the 12 public practice snapshots.
+- **Regime rescale:** probabilities are rescaled so their sum matches
+  E[M|drift] from a Poisson fit (ln E[M] = 0.88 + 8.75·D), where D is
+  the snapshot's median log drift.
+- **List length:** dynamic k\* (0–10) chosen by exact expected-points
+  maximisation over the contest bars (Poisson-binomial DP + exact
+  2^k enumeration). Games aged 60+ days are never picked.
+- **Empty-list guard:** a week with drift below −0.05 and no candidate
+  above 0.5 sends an empty list; a week with drift at or above −0.04
+  never sends one.
 
-- **Model:** gradient-boosted trees on breakout (40 depth-2 trees, lr 0.08,
-  min_leaf 50, pure stdlib), fitted on the 12 practice snapshots (2,325
-  eligible games, 68 breakouts). Ten features: spike-cleaned recent level,
-  peak share, post-peak retention, log age, favorites share, log session,
-  log visits, peak recency, a forward projection (level × damped growth ×
-  macro factor), and an old-game flag.
-- **Age gate:** no practice breakout is older than 59 days; games aged 60+
-  are never picked.
-- **Regime:** the snapshot drift D sets the expected breakout count (Poisson
-  fit); probabilities are rescaled to match it, with two drift guards for
-  the empty-list decision (D < −0.05 → `[]` unless a candidate is convincing;
-  D ≥ −0.04 → never `[]`).
-- **List length:** exact expected-points maximisation over the contest bars.
+## Validation (12 practice snapshots, leave-one-snapshot-out)
 
-Leave-one-snapshot-out: mean score **0.641** (baseline 0.048), 12/12 pass
-bar 0.2, 9/12 pass bar 0.4, 7/12 pass bar 0.6. Public examples (official
-checker): **76/100** in-sample. v1 (logistic) scored 0.608 LOSO / 84 in-sample:
-v2 wins the out-of-fold estimate, v1's in-sample number was the optimistic one.
+| metric | v2 (this) | v1 (logistic) |
+|---|---|---|
+| LOSO mean score | 0.641 | 0.608 |
+| pass bar 0.2 | 12/12 | 11/12 |
+| pass bar 0.4 | 9/12 | 9/12 |
+| pass bar 0.6 | 7/12 | 5/12 |
+| dev points | 72/96 | 72/96 |
+
+Public examples (`validate.py`, in-sample): 76/100, all deterministic,
+slowest run 0.08 s (cap 2 s).
+
+## Layout
+
+- `main.py` — the whole entry: features, GBT predictor (trees are data
+  in `WEIGHTS`), rescale, `choose_k`, guards, file I/O.
+- `LICENSE` — MIT.
+- `.makefun/owner.json` — payout-wallet claim file.

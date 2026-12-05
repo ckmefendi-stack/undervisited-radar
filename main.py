@@ -1,13 +1,13 @@
-#!/usr/bin/env python3
-"""Undervisited Radar — rank the games likeliest to break out.
+"""Undervisited Radar v2 — gradient-boosted breakout ranker.
 
-Reads one snapshot from /input/<id>.in and writes a ranked shortlist of at
-most 10 eligible game ids to /output/<id>.out. Pure standard library,
-deterministic: no randomness, no clock, ties broken by game id.
-
-The ranker is a gradient-boosted tree ensemble (40 depth-2 trees) over ten
-per-game features, with a Poisson regime rescale and a dynamic list length
-chosen by exact expected-points maximisation over the contest bars.
+Reads one snapshot from /input/<id>.in and writes {"ranked": [...]} to
+/output/<id>.out. The ranker scores every eligible game (visits < 25,000) with
+a gradient-boosted tree model (40 depth-2 trees over 10 raw features), rescales
+the probabilities to the week's expected breakout count (Poisson regime fit),
+then picks the list length that maximises the expected contest points. An age
+gate drops games 60+ days old, and two drift guards handle weeks where
+nothing is expected to break out. Stdlib only; deterministic (no randomness,
+no clock); ties break by (-probability, id).
 """
 
 import glob
@@ -15,386 +15,398 @@ import json
 import math
 import os
 
-# Contest score weights: a pick at rank i earns 1/log2(i+1) when correct.
-RANK_W = [0.0] + [1.0 / math.log2(i + 1) for i in range(1, 11)]
-RANK_CUM = [0.0]
-for _k in range(1, 11):
-    RANK_CUM.append(RANK_CUM[-1] + RANK_W[_k])
+WEIGHTS = {"f0":-3.5023,"lr":0.08,"trees":[[14,11.9777,[8,1.3863,[0.6708],[-0.8173]],[5,0.2861,[9.276],[-0.0938]]],[14,11.9777,[14,11.0127,[-0.7878],[0.7064]],[6,0.7455,[-0.7843],[4.5316]]],[14,11.0127,[9,2.4629,[-0.8603],[-0.0098]],[9,0.4169,[0.2098],[3.0347]]],[14,11.0127,[9,2.4629,[-0.8476],[-0.0092]],[6,0.7,[-0.7211],[2.0645]]],[14,11.9777,[8,1.3863,[0.6556],[-0.7724]],[5,0.2861,[2.5904],[-0.2804]]],[14,11.0127,[9,2.4629,[-0.8253],[0.0294]],[9,-0.0589,[-0.1723],[1.7484]]],[14,11.0127,[9,2.4629,[-0.8114],[0.0274]],[6,0.7,[-0.7214],[1.2926]]],[14,11.0127,[8,2.3979,[-0.1459],[-0.8412]],[9,-0.0589,[-0.2182],[1.3012]]],[14,11.0127,[9,2.4629,[-0.7846],[0.0724]],[15,0.0,[0.9697],[-0.8654]]],[14,11.9777,[8,1.3863,[0.5773],[-0.7208]],[5,0.2861,[1.4311],[-0.376]]],[14,11.0127,[9,1.4921,[-0.8089],[-0.0704]],[9,-0.0589,[-0.2807],[0.9654]]],[15,0.0,[13,0.5556,[0.6974],[-0.739]],[-0.9645]],[0,5.1139,[0,4.1454,[-0.9338],[-0.5227]],[6,0.7,[-0.7383],[0.6713]]],[15,0.0,[13,0.5556,[0.5793],[-0.7173]],[-0.9557]],[15,0.0,[13,0.5556,[0.5156],[-0.6997]],[-0.9493]],[0,6.0957,[10,2.7973,[-0.8669],[0.2041]],[6,0.7,[-0.8496],[0.7744]]],[0,5.1139,[0,4.1454,[-0.9144],[-0.4755]],[9,-0.0589,[-0.4247],[0.6255]]],[15,0.0,[13,0.7692,[0.4003],[-0.8104]],[-0.9389]],[15,0.0,[9,0.4169,[-0.3414],[0.5651]],[-0.9319]],[14,11.9777,[8,1.3863,[0.3697],[-0.6345]],[6,0.7455,[-0.785],[0.675]]],[15,0.0,[10,2.7973,[-0.1847],[0.6759]],[-0.9216]],[0,5.1139,[5,0.1136,[-0.4006],[-0.9092]],[9,-0.0589,[-0.3934],[0.4804]]],[6,0.7,[5,0.0988,[0.1887],[-0.7945]],[0,6.0957,[-0.2947],[0.5495]]],[15,0.0,[13,0.7692,[0.302],[-0.7929]],[-0.9102]],[15,0.0,[13,0.7692,[0.2745],[-0.778]],[-0.9021]],[6,0.6477,[10,3.1645,[-0.9009],[-0.1199]],[10,2.4765,[-0.3524],[0.4071]]],[15,0.0,[10,2.7973,[-0.1836],[0.525]],[-0.8921]],[14,11.9777,[8,1.3863,[0.2719],[-0.5763]],[5,0.2861,[0.5821],[-0.3635]]],[15,0.0,[9,-0.0589,[-0.3984],[0.3241]],[-0.8786]],[6,0.6477,[10,3.1645,[-0.8844],[-0.0972]],[0,6.0957,[-0.2622],[0.3882]]],[13,0.5556,[10,2.7973,[-0.1657],[0.5163]],[9,2.4629,[-0.8198],[0.097]]],[15,0.0,[13,0.7692,[0.2055],[-0.741]],[-0.8655]],[0,5.1139,[5,0.1136,[-0.1753],[-0.8902]],[9,-0.0589,[-0.356],[0.3283]]],[6,0.6477,[10,3.1645,[-0.8682],[-0.0882]],[9,-0.8514,[-0.5463],[0.2225]]],[15,0.0,[13,0.7692,[0.1824],[-0.7208]],[-0.853]],[15,0.0,[13,0.7692,[0.167],[-0.7045]],[-0.843]],[0,6.0957,[10,2.7973,[-0.7918],[0.2176]],[13,0.3846,[0.3907],[-0.5972]]],[6,0.6477,[10,3.1645,[-0.8488],[-0.0708]],[9,-0.8514,[-0.5278],[0.1943]]],[15,0.0,[13,0.7692,[0.1457],[-0.6728]],[-0.829]],[0,5.1139,[5,0.1136,[-0.06],[-0.877]],[10,2.9497,[-0.0809],[0.513]]]]}
 
-# Forward-projection macro factor: median V30/(30*m7) grows with drift D.
-# ln(median ratio) = 0.925 + 1.610*D, fitted on the 12 practice snapshots.
-PROJ_A = 0.925
-PROJ_B = 1.610
-
-# Games this old never broke out in the 12 practice snapshots (max age 59;
-# zero breakouts among 1000+ games aged 60+). They are never picked.
-AGE_LIMIT = 60
-
-# Nothing-week guard: every practice week with drift D < -0.05 had zero
-# breakouts, while every week with D >= -0.028 had some. A drift that low
-# with no convincing candidate means: send an empty list. Conversely a
-# week with D >= -0.04 is not a nothing week: never send [] there.
-EMPTY_D = -0.05
-EMPTY_PMAX = 0.5
-NEVER_EMPTY_D = -0.04
-
-# Which of the 16 computed features the tree ensemble reads (raw values,
-# no standardisation): log level, peak share, post-peak retention, log age,
-# favorites z, log session, log visits, peak recency, log projection,
-# old-game flag.
-MODEL_FEATURES = [0, 5, 6, 8, 9, 10, 11, 13, 14, 15]
-
-# Fitted ensemble (trees are data, fitted on the 12 practice snapshots).
-# f0 and trees are filled in by the fit step; poisson_a/b are the fitted
-# regime constants.
-WEIGHTS = {
-    "f0": -3.5023,
-    "lr": 0.08,
-    "poisson_a": 0.88,
-    "poisson_b": 8.75,
-    "trees": json.loads('[[8,11.7898,[3,1.3863,[0.2553],[-0.8147]],[2,0.7802,[-0.5724],[7.2535]]],[8,11.7898,[3,1.3863,[0.2331],[-0.7994]],[3,4.0943,[4.2145],[-0.7893]]],[8,11.7898,[8,10.8569,[-0.7856],[0.2502]],[2,0.7211,[-0.7969],[3.0736]]],[8,11.7898,[0,5.9572,[-0.7867],[0.1898]],[4,0.1517,[-0.0022],[2.986]]],[8,11.7898,[3,1.3863,[0.2891],[-0.7566]],[2,0.7211,[-0.8111],[1.9743]]],[8,10.8569,[4,2.2775,[-0.8485],[0.0636]],[4,0.1517,[-0.1406],[1.7618]]],[8,10.8569,[4,2.2775,[-0.8357],[0.0592]],[2,0.7211,[-0.7398],[1.2446]]],[8,10.8569,[4,2.2775,[-0.8225],[0.0551]],[4,0.1517,[-0.1862],[1.3199]]],[8,10.8569,[4,2.2775,[-0.8088],[0.0513]],[3,4.0943,[0.9475],[-0.8925]]],[8,10.8569,[4,2.2775,[-0.7946],[0.0478]],[2,0.7211,[-0.7442],[0.861]]],[2,0.7211,[5,2.7408,[-0.947],[-0.5998]],[9,0.0,[0.7007],[-0.9243]]],[0,5.4043,[4,1.3019,[-0.857],[-0.3449]],[2,0.7211,[-0.706],[0.7296]]],[9,0.0,[7,0.6923,[0.6038],[-0.854]],[-0.9668]],[9,0.0,[7,0.6923,[0.536],[-0.8415]],[-0.9602]],[0,5.4043,[4,1.3019,[-0.8358],[-0.2917]],[4,0.1517,[-0.3443],[0.7656]]],[2,0.7211,[5,2.7408,[-0.9256],[-0.5264]],[5,2.9069,[-0.0358],[1.0787]]],[9,0.0,[7,0.6923,[0.451],[-0.8221]],[-0.952]],[9,0.0,[4,0.1517,[-0.4063],[0.5807]],[-0.9449]],[2,0.7211,[5,2.7408,[-0.9121],[-0.4871]],[0,5.4043,[-0.522],[0.4662]]],[9,0.0,[5,2.7408,[-0.2357],[0.6642]],[-0.936]],[2,0.7211,[4,0.7423,[-0.901],[-0.4708]],[4,0.1517,[-0.3212],[0.5047]]],[9,0.0,[7,0.6923,[0.3397],[-0.8034]],[-0.9272]],[0,5.4043,[4,1.3019,[-0.7836],[-0.2201]],[4,0.1517,[-0.2903],[0.4908]]],[9,0.0,[7,0.6923,[0.3015],[-0.7875]],[-0.9178]],[9,0.0,[7,0.6923,[0.2732],[-0.7731]],[-0.9095]],[2,0.7211,[5,2.7408,[-0.8787],[-0.4]],[5,2.9069,[-0.0922],[0.7078]]],[9,0.0,[5,2.7408,[-0.2217],[0.4681]],[-0.8995]],[0,5.4043,[4,1.3019,[-0.751],[-0.1816]],[4,0.1517,[-0.2673],[0.3979]]],[9,0.0,[7,0.6923,[0.2294],[-0.7528]],[-0.8888]],[2,0.7211,[4,0.7423,[-0.86],[-0.3675]],[0,6.5768,[-0.1427],[0.5315]]],[9,0.0,[7,0.6923,[0.2046],[-0.7339]],[-0.8777]],[9,0.0,[5,2.7408,[-0.2157],[0.3839]],[-0.8681]],[0,5.4043,[4,1.3019,[-0.7152],[-0.1348]],[4,-0.7496,[-0.4364],[0.2739]]],[2,0.7211,[1,0.1,[-0.02],[-0.7077]],[0,6.5768,[-0.1356],[0.4576]]],[7,0.6923,[9,0.0,[0.1749],[-0.8183]],[1,0.4027,[-0.8769],[0.1797]]],[9,0.0,[7,0.6923,[0.1597],[-0.6975]],[-0.8441]],[9,0.0,[4,-0.7496,[-0.5057],[0.1853]],[-0.8335]],[8,11.7898,[1,0.4027,[-0.4339],[0.3024]],[1,0.4027,[0.4788],[-0.6319]]],[7,0.6923,[5,2.7408,[-0.2132],[0.3402]],[1,0.4027,[-0.8549],[0.1863]]],[2,0.7211,[4,0.7423,[-0.8164],[-0.2515]],[5,2.9069,[-0.1061],[0.4741]]]]'),
-}
+USE_FEATURES = [0, 5, 6, 8, 9, 10, 11, 13, 14, 15]
+POISSON_A = 0.88
+POISSON_B = 8.75
+AGE_GATE = 60
+ELIGIBLE_MAX = 25000
 
 
 def _sigmoid(x):
     if x >= 0:
         return 1.0 / (1.0 + math.exp(-x))
-    e = math.exp(x)
-    return e / (1.0 + e)
+    ex = math.exp(x)
+    return ex / (1.0 + ex)
 
 
-def _mean(xs):
-    return sum(xs) / len(xs) if xs else 0.0
-
-
-def _median(xs):
-    s = sorted(xs)
+def _median(vals):
+    s = sorted(vals)
     n = len(s)
     if n == 0:
         return 0.0
-    if n % 2:
-        return s[n // 2]
-    return 0.5 * (s[n // 2 - 1] + s[n // 2])
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return (s[mid - 1] + s[mid]) / 2.0
 
 
-def _ols(xs, ys):
-    """Plain OLS slope of ys on xs (equal-length lists)."""
-    n = len(xs)
-    if n < 2:
+def _clamp(x, lo, hi):
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+
+def _ols_slope(ys):
+    """Unweighted OLS slope of ys against its own index 0..len-1."""
+    m = len(ys)
+    if m < 2:
         return 0.0
-    mx = _mean(xs)
-    my = _mean(ys)
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    den = sum((x - mx) ** 2 for x in xs)
-    return num / den if den > 0 else 0.0
+    tbar = (m - 1) / 2.0
+    ybar = sum(ys) / m
+    num = 0.0
+    den = 0.0
+    for t, y in enumerate(ys):
+        dt = t - tbar
+        num += dt * (y - ybar)
+        den += dt * dt
+    if den == 0:
+        return 0.0
+    return num / den
+
+
+def _weighted_slope(ys):
+    """OLS slope of ys against its index, weighted 1+t for day t."""
+    m = len(ys)
+    if m < 2:
+        return 0.0
+    ws = [1.0 + t for t in range(m)]
+    wsum = sum(ws)
+    tbar = sum(w * t for w, t in zip(ws, range(m))) / wsum
+    ybar = sum(w * y for w, y in zip(ws, ys)) / wsum
+    num = 0.0
+    den = 0.0
+    for t, y in enumerate(ys):
+        w = ws[t]
+        dt = t - tbar
+        num += w * dt * (y - ybar)
+        den += w * dt * dt
+    if den == 0:
+        return 0.0
+    return num / den
+
+
+def _accel(logs):
+    """Second-half OLS slope minus first-half OLS slope of log series."""
+    n = len(logs)
+    h = n // 2
+    first = logs[:h]
+    second = logs[h:]
+    if len(first) < 2 or len(second) < 2:
+        return 0.0
+    return _ols_slope(second) - _ols_slope(first)
 
 
 def snapshot_context(games):
-    """Snapshot-level quantities shared by every game's features."""
+    """Per-snapshot regime and favourite-share statistics over ALL games."""
     drifts = []
     shares = []
     for g in games:
-        d = g.get("daily_visits") or []
-        if not d:
-            continue
-        m7 = _mean(d[-min(7, len(d)):])
-        p7 = _mean(d[:min(7, len(d))])
+        daily = g["daily_visits"]
+        m7 = sum(daily[-7:]) / len(daily[-7:])
+        p7 = sum(daily[:7]) / len(daily[:7])
         drifts.append(math.log((m7 + 10.0) / (p7 + 10.0)))
-        v = g.get("visits", 0)
+        v = g["visits"]
         if v > 0:
-            shares.append(g.get("favorites", 0) / float(v))
-    med = _median(shares)
-    mad = _median([abs(x - med) for x in shares]) if shares else 0.0
+            shares.append(g["favorites"] / v)
+    drift = _median(drifts)
+    fav_med = _median(shares)
+    devs = [abs(s - fav_med) for s in shares]
+    fav_mad = _median(devs)
+    if fav_mad < 1e-9:
+        fav_mad = 1e-9
     return {
-        "drift": _median(drifts),
-        "fav_med": med,
-        "fav_mad": mad if mad > 1e-9 else 1e-9,
-        "fav_prior": med,
+        "D": drift,
+        "fav_med": fav_med,
+        "fav_mad": fav_mad,
+        "fav_prior": fav_med,
     }
 
 
-def game_features(g, ctx):
-    """Sixteen raw features for one game, in fixed order. No name, creator,
-    id or date is used."""
-    d = list(g.get("daily_visits") or [])
-    age = max(1, int(g.get("days_since_release", 1)))
-    n = min(len(d), age)
-    act = d[len(d) - n:] if n > 0 else [0]
-    n = len(act)
-    visits = int(g.get("visits", 0))
-    fav = int(g.get("favorites", 0))
+def game_features(game, ctx):
+    """16 raw features for one game, in the fixed order of the spec."""
+    daily = game["daily_visits"]
+    age = max(1, game["days_since_release"])
+    n = min(len(daily), age)
+    act = daily[len(daily) - n:] if n > 0 else []
+    visits = game["visits"]
+    fav = game["favorites"]
+    drift = ctx["D"]
 
-    # Spike-cleaned recent level: last five active days, exponentially
-    # weighted (decay 0.8, most recent heaviest). A lone day above 1.5x the
-    # second-highest day is capped when the game did not hold the peak.
-    win = act[-min(5, n):]
-    ordered = sorted(win, reverse=True)
-    top1 = ordered[0] if ordered else 0
-    top2 = ordered[1] if len(ordered) > 1 else top1
-    peak_pos = 0
-    for i in range(1, n):
-        if act[i] > act[peak_pos]:
-            peak_pos = i
-    peak = act[peak_pos] if n else 0
-    if n > 1 and peak_pos < n - 1 and peak > 0:
-        post_ret = _mean(act[peak_pos + 1:]) / float(peak)
-    else:
+    # --- spike-cleaned level over the last 5 active days ---
+    win = act[-5:]
+    m1 = max(win) if win else 0
+    m2 = 0
+    if len(win) >= 2:
+        m2 = sorted(win, reverse=True)[1]
+    peak = 0
+    kpk = 0
+    if act:
+        peak = max(act)
+        kpk = act.index(peak)
+    if n <= 1 or peak == 0 or kpk >= n - 1:
         post_ret = 1.0
-    if top1 > 1.5 * top2 and post_ret < 0.5 and top1 > 0:
-        cap = 1.5 * top2
-        win = [cap if x == top1 else x for x in win]
-    wsum = 0.0
-    lsum = 0.0
-    for i, x in enumerate(win):
-        w = 0.8 ** (len(win) - 1 - i)
-        wsum += w
-        lsum += w * x
-    level = lsum / wsum if wsum > 0 else 0.0
+    else:
+        after = act[kpk + 1:]
+        post_ret = (sum(after) / len(after)) / peak
+    if m1 > 1.5 * m2 and post_ret < 0.5 and m1 > 0:
+        cap = 1.5 * m2
+        win = [cap if x == m1 else x for x in win]
+    wlen = len(win)
+    if wlen == 0:
+        level = 0.0
+    else:
+        num = 0.0
+        den = 0.0
+        for i, x in enumerate(win):
+            w = 0.8 ** (wlen - 1 - i)
+            num += w * x
+            den += w
+        level = num / den
 
-    m7 = _mean(act[-min(7, n):])
-    p7 = _mean(act[:min(7, n)])
+    # --- growth, slope, acceleration over the active window ---
+    if act:
+        m7 = sum(act[-7:]) / len(act[-7:])
+        p7 = sum(act[:7]) / len(act[:7])
+    else:
+        m7 = 0.0
+        p7 = 0.0
     growth = math.log((m7 + 10.0) / (p7 + 10.0))
-
-    # Time-weighted log slope (recent days count more).
-    logd = [math.log1p(x) for x in act]
-    if n >= 2:
-        ws = [1.0 + t for t in range(n)]
-        wtot = sum(ws)
-        mt = sum(w * t for w, t in zip(ws, range(n))) / wtot
-        my = sum(w * y for w, y in zip(ws, logd)) / wtot
-        num = sum(w * (t - mt) * (y - my) for w, t, y in zip(ws, range(n), logd))
-        den = sum(w * (t - mt) ** 2 for w, t in zip(ws, range(n)))
-        slope = num / den if den > 0 else 0.0
+    logs = [math.log(1.0 + x) for x in act]
+    slope = _weighted_slope(logs)
+    accel = _accel(logs)
+    if n < 2:
+        up_frac = 0.0
     else:
-        slope = 0.0
-
-    # Acceleration: second-half slope minus first-half slope.
-    half = n // 2
-    if half >= 2 and n - half >= 2:
-        s1 = _ols(list(range(half)), logd[:half])
-        s2 = _ols(list(range(n - half)), logd[half:])
-        accel = s2 - s1
-    else:
-        accel = 0.0
-
-    up_frac = 0.0
-    if n >= 2:
-        up_frac = sum(1 for t in range(1, n) if act[t] > act[t - 1]) / float(n - 1)
-
-    total = float(sum(act))
+        up = sum(1 for t in range(1, n) if act[t] > act[t - 1])
+        up_frac = up / (n - 1)
+    total = sum(act)
     peak_share = (peak / total) if total > 0 else 0.0
-
-    # Tail jump: last third of days versus the third before it.
     m3 = max(1, n // 3)
     if n >= 2 * m3:
-        recent = _mean(act[-m3:])
-        prev = _mean(act[-2 * m3:-m3])
-        tail_jump = math.log((recent + 10.0) / (prev + 10.0))
+        last = act[-m3:]
+        prev = act[-2 * m3:-m3]
+        tail_jump = math.log(
+            (sum(last) / len(last) + 10.0) / (sum(prev) / len(prev) + 10.0)
+        )
     else:
         tail_jump = 0.0
 
-    # Favorites share, smoothed toward the snapshot prior and z-scored
-    # against the snapshot's own median/MAD.
-    fav_s = (fav + 50.0 * ctx["fav_prior"]) / (visits + 50.0) if visits >= 0 else 0.0
-    fav_z = (fav_s - ctx["fav_med"]) / ctx["fav_mad"]
-
-    peak_rec = (n - 1 - peak_pos) / float(max(n - 1, 1))
-
-    # Forward projection: 30 days at the cleaned level, grown by the
-    # (shrunk, clamped) log slope and the macro factor phi(D).
-    phi = math.exp(PROJ_A + PROJ_B * ctx["drift"])
-    horizon = min(15.0, n + 3.0)
-    slope_eff = slope * n / (n + 3.0)
-    growth_rate = max(-0.3, min(0.3, slope_eff))
-    proj_rate = level * math.exp(growth_rate * horizon) * phi
+    # --- favourites, recency, forward projection ---
+    fav_z = (
+        ((fav + 50.0 * ctx["fav_prior"]) / (visits + 50.0)) - ctx["fav_med"]
+    ) / ctx["fav_mad"]
+    peak_rec = (n - 1 - kpk) / max(n - 1, 1)
+    phi = math.exp(0.925 + 1.610 * drift)
+    horizon = min(15, n + 3)
+    slope_eff = slope * n / (n + 3)
+    se = _clamp(slope_eff, -0.3, 0.3)
+    proj_rate = level * math.exp(se * horizon) * phi
     log_proj = math.log(visits + 30.0 * proj_rate + 1.0)
+    is_old = 1.0 if age >= 60 else 0.0
 
     return [
-        math.log(level + 1.0),          # 0 log level (spike-cleaned)
-        growth,                          # 1 log growth, 2nd half vs 1st
-        slope,                           # 2 time-weighted log slope
-        accel,                           # 3 acceleration
-        up_frac,                         # 4 share of up days
-        peak_share,                      # 5 max-day share
-        post_ret,                        # 6 post-peak retention
-        tail_jump,                       # 7 recent tail jump (log)
-        math.log(age),                   # 8 log age
-        fav_z,                           # 9 favorites share z (snapshot)
-        math.log(max(1.0, float(g.get("avg_session_min", 1.0)))),  # 10 log session
-        math.log(visits + 1.0),          # 11 log total visits
-        ctx["drift"],                    # 12 macro drift
-        peak_rec,                        # 13 peak recency (0 = peak last day)
-        log_proj,                        # 14 log forward projection
-        1.0 if age >= AGE_LIMIT else 0.0,  # 15 old-game flag
+        math.log(level + 1.0),              # 0 log_level
+        growth,                              # 1 growth
+        slope,                               # 2 slope
+        accel,                               # 3 accel
+        up_frac,                             # 4 up_frac
+        peak_share,                          # 5 peak_share
+        post_ret,                            # 6 post_ret
+        tail_jump,                           # 7 tail_jump
+        math.log(age),                       # 8 log_age
+        fav_z,                               # 9 fav_z
+        math.log(max(1, game["avg_session_min"])),  # 10 log_sess
+        math.log(visits + 1.0),             # 11 log_visits
+        drift,                               # 12 D
+        peak_rec,                            # 13 peak_rec
+        log_proj,                            # 14 log_proj
+        is_old,                              # 15 is_old
     ]
 
 
-def _tree_score(node, x):
-    """Walk one depth-2 tree: internal node [feat, thr, left, right],
-    leaf [value]."""
-    while len(node) > 1:
-        if x[node[0]] <= node[1]:
-            node = node[2]
+def _tree_value(tree, feats):
+    """Walk one depth-2 tree; internal node [feat, thr, left, right], leaf [val]."""
+    node = tree
+    while len(node) == 4:
+        feat, thr, left, right = node
+        if feats[feat] <= thr:
+            node = left
         else:
-            node = node[3]
+            node = right
     return node[0]
 
 
-def breakout_prob(feat):
-    """Calibrated breakout probability: sigmoid of the boosted log-odds
-    over the fitted feature subset. Falls back to the forward projection
-    when no trees are fitted, so the program still ranks by its own
-    30-day projection instead of emitting an arbitrary order."""
-    trees = WEIGHTS["trees"]
+def predict_proba(feats, weights):
+    """GBT probability: sigmoid(f0 + lr * sum of tree values).
+
+    Falls back to the forward projection alone when no trees are fitted:
+    log_proj (feature 14) is ln(visits + 30 * projected rate + 1), so a
+    breakout (100,000 visits) sits near ln(100000) = 11.5; the gentle
+    logistic around that point keeps the program ranking sensibly even
+    with an empty weights table instead of crashing.
+    """
+    trees = weights.get("trees") if isinstance(weights, dict) else None
     if not trees:
-        return _sigmoid(feat[14] - 9.0)
-    x = [feat[j] for j in MODEL_FEATURES]
-    total = WEIGHTS["f0"]
-    lr = WEIGHTS["lr"]
+        return _sigmoid((feats[14] - 11.5) * 1.5)
+    total = 0.0
     for tree in trees:
-        total += lr * _tree_score(tree, x)
-    return _sigmoid(total)
+        total += _tree_value(tree, feats)
+    return _sigmoid(weights["f0"] + weights["lr"] * total)
 
 
-def rescale_to_regime(ps, drift):
-    """Rescale probabilities so their sum matches E[M|drift] from the
-    fitted Poisson regime ln(E[M]) = poisson_a + poisson_b * drift."""
-    e = WEIGHTS["poisson_a"] + WEIGHTS["poisson_b"] * drift
-    if e > 20.0:
-        e = 20.0
-    elif e < -20.0:
-        e = -20.0
+def rescale_probs(probs, drift):
+    """Rescale all eligible probabilities to the regime's expected count."""
+    e = _clamp(POISSON_A + POISSON_B * drift, -20.0, 20.0)
     target = math.exp(e)
-    s = sum(ps)
+    s = sum(probs)
     if s <= 0:
-        return ps
-    f = target / s
-    return [min(p * f, 0.95) for p in ps]
+        return list(probs)
+    factor = target / s
+    return [min(0.95, p * factor) for p in probs]
 
 
-def _poisson_binomial(ps, cap):
-    """PMF of the sum of independent Bernoulli(ps), truncated at cap."""
-    pmf = [1.0] + [0.0] * cap
-    for p in ps:
-        nxt = [0.0] * (cap + 1)
-        for j in range(cap + 1):
-            if pmf[j] == 0.0:
-                continue
-            nxt[j] += pmf[j] * (1.0 - p)
-            if j + 1 <= cap:
-                nxt[j + 1] += pmf[j] * p
-        pmf = nxt
-    return pmf
+# Contest score weights: rank i earns 1/log2(i+1); WCUM[k] sums the first k.
+W = [0.0] + [1.0 / math.log2(i + 1) for i in range(1, 11)]
+WCUM = [0.0]
+for _i in range(1, 11):
+    WCUM.append(WCUM[-1] + W[_i])
+BARS = (0.2, 0.4, 0.6)
 
 
-def choose_k(cands, all_p):
-    """cands: [(id, p)] sorted by (-p, id), top 10 max. all_p: p of every
-    eligible game. Returns (k, expected points). Exact enumeration."""
-    top = cands[:10]
-    n_all = len(all_p)
-    cap = min(n_all, 60)
-    pmf_all = _poisson_binomial(all_p, cap)
-    best_k = 0
-    best_e = 5.0 * pmf_all[0]
-    top_p = [p for _, p in top]
-    for k in range(1, len(top) + 1):
-        rest_p = all_p[k:]
-        pmf_rest = _poisson_binomial(rest_p, cap)
-        cdf = [0.0] * (cap + 1)
-        run = 0.0
-        for j in range(cap + 1):
-            run += pmf_rest[j]
-            cdf[j] = run
-        e_k = 0.0
-        for mask in range(1 << k):
-            prob = 1.0
-            num = 0.0
-            h = 0
-            for i in range(k):
-                if mask & (1 << i):
-                    prob *= top_p[i]
-                    num += RANK_W[i + 1]
-                    h += 1
-                else:
-                    prob *= (1.0 - top_p[i])
-            if prob == 0.0:
-                continue
-            ep = 0.0
-            for bar in (0.2, 0.4, 0.6):
-                if num <= 0:
+def _poisson_binomial_cdf(probs, cap=60):
+    """cdf[x] = P(M <= x) for a Poisson-binomial count M over probs."""
+    dist = [1.0] + [0.0] * cap
+    hi = 0
+    for p in probs:
+        top = min(cap, hi + 1)
+        for m in range(top, 0, -1):
+            dist[m] = dist[m] * (1.0 - p) + dist[m - 1] * p
+        dist[0] = dist[0] * (1.0 - p)
+        hi = top
+    cdf = []
+    run = 0.0
+    for m in range(cap + 1):
+        run += dist[m]
+        cdf.append(run)
+    return cdf
+
+
+def _expected_for_k(k, topk_probs, cdf):
+    """Expected contest points (sum over 3 bars x 2 pts) for a fixed k."""
+    total = 0.0
+    npat = 1 << k
+    for mask in range(npat):
+        prob = 1.0
+        earned = 0.0
+        h = 0
+        for i in range(k):
+            if mask & (1 << i):
+                prob *= topk_probs[i]
+                earned += W[i + 1]
+                h += 1
+            else:
+                prob *= 1.0 - topk_probs[i]
+        if prob == 0.0 or earned <= 0.0:
+            continue
+        pts = 0.0
+        for bar in BARS:
+            limit = earned / bar
+            tmax = -1
+            for t in range(10, k - 1, -1):
+                if WCUM[t] <= limit:
+                    tmax = t
                     break
-                lim = num / bar
-                tmax = None
-                for t in range(k, 11):
-                    if RANK_CUM[t] <= lim:
-                        tmax = t
-                    else:
-                        break
-                if tmax is None:
+            if tmax < 0:
+                continue
+            if tmax >= 10:
+                pts += 2.0
+            else:
+                need = tmax - h
+                if need < 0:
                     continue
-                if tmax >= 10:
-                    ep += 2.0
-                else:
-                    need = tmax - h
-                    if need < 0:
-                        continue
-                    if need >= cap:
-                        ep += 2.0
-                    else:
-                        ep += 2.0 * cdf[need]
-            e_k += prob * ep
-        if e_k > best_e + 1e-12:
-            best_e = e_k
+                if need > 60:
+                    need = 60
+                pts += 2.0 * cdf[need]
+        total += prob * pts
+    return total
+
+
+def choose_k(elig, cands, drift):
+    """Pick the list length (0..10) with the highest expected contest points.
+
+    elig: [(prob, id)] for every eligible game. cands: [(prob, id)] for the
+    age-gated candidates, sorted by (-prob, id). Ties go to the smaller k.
+    """
+    p_none = 1.0
+    for p, _ in elig:
+        p_none *= 1.0 - p
+    best_k = 0
+    best_val = 5.0 * p_none
+    cand_probs = [p for p, _ in cands]
+    for k in range(1, 11):
+        if k > len(cands):
+            break
+        topk_ids = set(gid for _, gid in cands[:k])
+        outside = [p for p, gid in elig if gid not in topk_ids]
+        cdf = _poisson_binomial_cdf(outside, 60)
+        val = _expected_for_k(k, cand_probs[:k], cdf)
+        if val > best_val:
+            best_val = val
             best_k = k
-    return best_k, best_e
+    return best_k
 
 
-def run(in_path, out_path):
-    """Read one snapshot, rank its eligible games, write the shortlist."""
-    with open(in_path, "r", encoding="utf-8") as f:
-        snap = json.load(f)
-    games = snap.get("games", [])
+def rank_snapshot(snapshot, weights):
+    """Rank one snapshot: returns the list of game ids to submit."""
+    games = snapshot["games"]
     ctx = snapshot_context(games)
-    scored = []
-    all_p = []
+    drift = ctx["D"]
+    raw = []
     for g in games:
-        if int(g.get("visits", 0)) >= 25000:
+        if g["visits"] >= ELIGIBLE_MAX:
             continue
-        if int(g.get("days_since_release", 1)) >= AGE_LIMIT:
-            continue
-        p = breakout_prob(game_features(g, ctx))
-        scored.append((str(g.get("id")), p))
-        all_p.append(p)
-    scored.sort(key=lambda t: (-t[1], t[0]))
-    all_p = [p for _, p in scored]
-    # Regime rescale: match the snapshot's expected breakout count E[M|D].
-    resc = rescale_to_regime(all_p, ctx["drift"])
-    scored = [(gid, p) for (gid, _), p in zip(scored, resc)]
-    scored.sort(key=lambda t: (-t[1], t[0]))
-    all_p = [p for _, p in scored]
-    k, _e = choose_k(scored, all_p)
-    if ctx["drift"] < EMPTY_D and all_p and max(all_p) < EMPTY_PMAX:
-        k = 0  # nothing-like week, no convincing candidate: send []
-    elif k == 0 and ctx["drift"] >= NEVER_EMPTY_D and scored:
-        k = 1  # drift says breakouts exist; never send [] here
-    picks = [gid for gid, _ in scored[:k]]
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"ranked": picks}, separators=(",", ":")))
+        feats = game_features(g, ctx)
+        p = predict_proba(feats, weights)
+        age = max(1, g["days_since_release"])
+        raw.append((p, g["id"], age))
+    if not raw:
+        return []
+    scaled = rescale_probs([p for p, _, _ in raw], drift)
+    elig = [(scaled[i], raw[i][1]) for i in range(len(raw))]
+    cands = [(scaled[i], raw[i][1]) for i in range(len(raw)) if raw[i][2] < AGE_GATE]
+    cands.sort(key=lambda c: (-c[0], c[1]))
+    max_prob = max((p for p, _ in cands), default=0.0)
+    k = choose_k(elig, cands, drift)
+    # Zero-week guards: empty list in a dead week, never empty in a live one.
+    if drift < -0.05 and max_prob < 0.5:
+        k = 0
+    if k == 0 and drift >= -0.04 and cands:
+        k = 1
+    if k > len(cands):
+        k = len(cands)
+    return [gid for _, gid in cands[:k]]
 
 
 def main():
     ins = sorted(glob.glob("/input/*.in"))
     if not ins:
-        return 1
+        return
     in_path = ins[0]
-    cid = os.path.basename(in_path)
-    if cid.endswith(".in"):
-        cid = cid[:-3]
-    out_path = "/output/" + cid + ".out"
-    run(in_path, out_path)
-    return 0
+    with open(in_path, "r", encoding="utf-8") as f:
+        snapshot = json.load(f)
+    ranked = rank_snapshot(snapshot, WEIGHTS)
+    base = os.path.basename(in_path)
+    stem = base[:-3] if base.endswith(".in") else base
+    os.makedirs("/output", exist_ok=True)
+    out_path = os.path.join("/output", stem + ".out")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump({"ranked": ranked}, f)
+        f.write("\n")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
